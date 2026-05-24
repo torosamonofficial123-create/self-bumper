@@ -1,4 +1,3 @@
-
 import os
 import sys
 import asyncio
@@ -60,7 +59,8 @@ COMMANDS_QUEUE = [
 # ==========================================
 # 3. ボットクライアントの初期化
 # ==========================================
-bot = commands.Bot(command_prefix="!", self_bot=True, intents=intents)
+# discord.py-selfにはIntentsクラスが存在せずエラーとなるため、関連行および引数(intents=intents)を完全に消去しました
+bot = commands.Bot(command_prefix="!", self_bot=True)
 
 async def run_single_command_loop(channel, cmd_info):
     """

@@ -2,10 +2,40 @@ import os
 import sys
 import asyncio
 import random
-import traceback  # 🚨 詳細なエラーログ（スタックトレース）を出力するためにインポート
+import traceback
 from dotenv import load_dotenv
 import discord
-from aiohttp import web  # 🌐 RenderのWeb Service用HTTPサーバーのためのインポート
+import discord.state  # 🚨 モンキーパッチのために内部状態管理モジュールをインポート
+from aiohttp import web
+
+# ==========================================
+# 0. 外部ライブラリのバグを修正するモンキーパッチ
+# ==========================================
+# Discordの仕様変更により、READY_SUPPLEMENTALイベント内の特定フィールドが None (null) で
+# 返されるようになり、ライブラリ内部で TypeError: 'NoneType' object is not iterable が
+# 発生する問題を、メソッドの実行直前にデータを書き換えることで修正します。
+
+# 元の解析メソッドを退避
+original_parse_ready_supplemental = discord.state.ConnectionState.parse_ready_supplemental
+
+def patched_parse_ready_supplemental(self, data):
+    """
+    Discordから受信したデータ内の各フィールドを検証し、None であれば空のリストに補正するラッパー関数。
+    """
+    if isinstance(data, dict):
+        # 反復処理（iterable）でクラッシュする可能性のある主要なリスト型フィールドを走査
+        target_keys = ['pending_payments', 'presences', 'merged_members', 'merged_presences']
+        for key in target_keys:
+            # フィールド自体は存在するが値が None (null) になっている場合、空のリストを代入してエラーを防止
+            if data.get(key) is None:
+                data[key] = []
+                
+    # 補正済みのデータを元の解析メソッドに引き渡す
+    return original_parse_ready_supplemental(self, data)
+
+# 修正したメソッドをライブラリのクラスへ再代入して上書き
+discord.state.ConnectionState.parse_ready_supplemental = patched_parse_ready_supplemental
+
 
 # ==========================================
 # 1. 環境変数の読み込みと入力バリデーション
@@ -14,7 +44,6 @@ load_dotenv()
 
 TOKEN = os.getenv("DISCORD_TOKEN")
 CHANNEL_ID_STR = os.getenv("TARGET_CHANNEL_ID")
-# Renderは動的にポートを割り当てるため、環境変数 PORT を取得（デフォルトは8080）
 PORT_STR = os.getenv("PORT", "8080")
 
 if not TOKEN:
@@ -59,7 +88,6 @@ COMMANDS_QUEUE = [
 # ==========================================
 # 3. ボットクライアントの初期化
 # ==========================================
-# commands.Botの内部初期化ループで NoneType エラーが発生するのを防ぐため、より軽量な discord.Client を直接使用します
 bot = discord.Client()
 
 async def run_single_command_loop(channel, cmd_info):
@@ -136,15 +164,11 @@ async def main():
     
     try:
         print(f"🌐 接続待ち受けを開始します (Port: {PORT})", flush=True)
-        # WebサーバーとDiscord Botの起動を並行して実行
-        await asyncio.gather(
-            site.start(),
-            bot.start(TOKEN)
-        )
+        await site.start()
+        await bot.start(TOKEN)
     except discord.LoginFailure:
         print("エラー: トークンが無効です。", file=sys.stderr, flush=True)
     except Exception as e:
-        # 🚨 エラーメッセージだけでなく、発生行数と詳細なスタックトレースをログに明示的に出力させる
         print(f"メインループ内でエラーが発生しました: {e}", file=sys.stderr, flush=True)
         traceback.print_exc(file=sys.stderr)
     finally:

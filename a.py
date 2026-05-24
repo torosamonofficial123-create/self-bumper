@@ -60,8 +60,6 @@ COMMANDS_QUEUE = [
 # ==========================================
 # 3. ボットクライアントの初期化
 # ==========================================
-intents = discord.Intents.default()
-intents.messages = True
 bot = commands.Bot(command_prefix="!", self_bot=True, intents=intents)
 
 async def run_single_command_loop(channel, cmd_info):

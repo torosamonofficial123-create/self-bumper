@@ -2,9 +2,9 @@ import os
 import sys
 import asyncio
 import random
+import traceback  # 🚨 詳細なエラーログ（スタックトレース）を出力するためにインポート
 from dotenv import load_dotenv
 import discord
-from discord.ext import commands
 from aiohttp import web  # 🌐 RenderのWeb Service用HTTPサーバーのためのインポート
 
 # ==========================================
@@ -18,7 +18,7 @@ CHANNEL_ID_STR = os.getenv("TARGET_CHANNEL_ID")
 PORT_STR = os.getenv("PORT", "8080")
 
 if not TOKEN:
-    print("エラー: Renderの環境変数(Environment)に 'DISCORD_TOKEN' が設定されていません。確認してください。", file=sys.stderr, flush=True)
+    print("エラー: Renderの環境変数(Environment)に 'DISCORD_TOKEN' が設定されていません。", file=sys.stderr, flush=True)
     sys.exit(1)
 
 try:
@@ -59,7 +59,8 @@ COMMANDS_QUEUE = [
 # ==========================================
 # 3. ボットクライアントの初期化
 # ==========================================
-bot = commands.Bot(command_prefix="!", self_bot=True)
+# commands.Botの内部初期化ループで NoneType エラーが発生するのを防ぐため、より軽量な discord.Client を直接使用します
+bot = discord.Client()
 
 async def run_single_command_loop(channel, cmd_info):
     """
@@ -143,7 +144,9 @@ async def main():
     except discord.LoginFailure:
         print("エラー: トークンが無効です。", file=sys.stderr, flush=True)
     except Exception as e:
+        # 🚨 エラーメッセージだけでなく、発生行数と詳細なスタックトレースをログに明示的に出力させる
         print(f"メインループ内でエラーが発生しました: {e}", file=sys.stderr, flush=True)
+        traceback.print_exc(file=sys.stderr)
     finally:
         await runner.cleanup()
 

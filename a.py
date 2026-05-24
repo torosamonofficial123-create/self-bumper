@@ -9,40 +9,62 @@ import discord.state  # 🚨 モンキーパッチのために内部状態管理
 from aiohttp import web
 
 # ==========================================
-# 0. 外部ライブラリのバグを修正するモンキーパッチ（強化版）
+# 0. 外部ライブラリのバグを修正するモンキーパッチ（完全防御版）
 # ==========================================
-# 前回のクラッシュは、Discordから渡される data が純粋な dict 型を継承していない
-# 特殊なマッピングオブジェクトであったため、型チェックをすり抜けて発生していました。
-# どんなマッピングオブジェクトであっても安全に変更可能にする例外ハンドリングを追加。
+# 前回のクラッシュは、Discordから渡される data オブジェクトが、通常のアイテム代入や
+# dict(data) による複製・変換を受け付けない、変更不可能な特殊オブジェクト（Protobuf等）
+# であったためにパッチが機能していませんでした。
+# オブジェクトの型が何であれ、.get() メソッド呼び出しを確実にインターセプトするプロキシクラスを実装します。
 
 original_parse_ready_supplemental = discord.state.ConnectionState.parse_ready_supplemental
 
+class SafeReadySupplementalDict(dict):
+    """
+    元のオブジェクトをラップし、特定のキーが None の場合に強制的に空リストを返す安全な疑似辞書クラス。
+    """
+    def __init__(self, original_data):
+        self._original = original_data
+        try:
+            # 元のオブジェクトがマッピングやイテラブルであれば要素を自身の辞書へコピー
+            super().__init__(original_data)
+        except Exception:
+            # コピーできない特殊オブジェクトの場合は空の辞書として初期化
+            super().__init__()
+
+    def get(self, key, default=None):
+        # 巡回処理で NoneType エラーの原因となる主要なゲートウェイキーを監視
+        if key in ['pending_payments', 'presences', 'merged_members', 'merged_presences']:
+            val = None
+            if key in self:
+                val = super().get(key)
+            elif hasattr(self._original, 'get'):
+                val = self._original.get(key, None)
+            
+            # 値が None (null) であれば、強制的に空リストを返して反復処理のクラッシュを防ぐ
+            if val is None:
+                return []
+            return val
+
+        # 対象外の通常のキーは、自身または元のオブジェクトからそのまま取得
+        if key in self:
+            return super().get(key, default)
+        if hasattr(self._original, 'get'):
+            return self._original.get(key, default)
+        return default
+
+    def __getitem__(self, key):
+        # ブラケットによるデータアクセス（data['key']）の際も、安全な get を経由させる
+        val = self.get(key, KeyError)
+        if val is KeyError:
+            raise KeyError(key)
+        return val
+
 def patched_parse_ready_supplemental(self, data):
     """
-    Discordから受信したデータ内の各フィールドを検証し、None であれば空のリストに補正するラッパー関数。
-    イミュータブル（変更不能）なマッピングオブジェクトだった場合も自動で辞書に変換してパッチを適用します。
+    受信したデータを安全なプロキシ辞書クラスでラップして元の解析メソッドへ引き渡すラッパー関数。
     """
     if data is not None:
-        target_keys = ['pending_payments', 'presences', 'merged_members', 'merged_presences']
-        for key in target_keys:
-            try:
-                # 通常の辞書であれば直接 None を空リストに置き換える
-                if data.get(key) is None:
-                    data[key] = []
-            except (TypeError, AttributeError):
-                # 変更不可能なオブジェクト、または dict を直接継承していない場合は
-                # 辞書型としてシャローコピーを再生成し、値を安全に上書きできるように補正
-                try:
-                    data = dict(data)
-                    if data.get(key) is None:
-                        data[key] = []
-                except Exception:
-                    # 万が一辞書変換すらできない不正なオブジェクトの場合は処理をスキップ
-                    pass
-            except Exception:
-                pass
-                
-    # 補正を完了、またはスキップしたデータを元の解析メソッドに引き渡す
+        data = SafeReadySupplementalDict(data)
     return original_parse_ready_supplemental(self, data)
 
 # 修正したメソッドをライブラリのクラスへ再代入して完全に上書き

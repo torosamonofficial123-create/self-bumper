@@ -36,14 +36,24 @@ except ValueError as e:
 # ==========================================
 COMMANDS_QUEUE = [
     {
-        "bot_id": 111111111111111111,
-        "name": "ping",
-        "interval": 5
+        "bot_id": 761562078095867916,
+        "name": "up",
+        "interval": 7200
     },
     {
-        "bot_id": 222222222222222222,
-        "name": "help",
-        "interval": 10
+        "bot_id": 903541413298450462,
+        "name": "up",
+        "interval": 3600
+    },
+    {
+        "bot_id": 981314695543783484,
+        "name": "up",
+        "interval": 3600
+    },
+    {
+        "bot_id": 302050872383242240,
+        "name": "bump",
+        "interval": 7200
     }
 ]
 

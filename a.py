@@ -9,31 +9,43 @@ import discord.state  # 🚨 モンキーパッチのために内部状態管理
 from aiohttp import web
 
 # ==========================================
-# 0. 外部ライブラリのバグを修正するモンキーパッチ
+# 0. 外部ライブラリのバグを修正するモンキーパッチ（強化版）
 # ==========================================
-# Discordの仕様変更により、READY_SUPPLEMENTALイベント内の特定フィールドが None (null) で
-# 返されるようになり、ライブラリ内部で TypeError: 'NoneType' object is not iterable が
-# 発生する問題を、メソッドの実行直前にデータを書き換えることで修正します。
+# 前回のクラッシュは、Discordから渡される data が純粋な dict 型を継承していない
+# 特殊なマッピングオブジェクトであったため、型チェックをすり抜けて発生していました。
+# どんなマッピングオブジェクトであっても安全に変更可能にする例外ハンドリングを追加。
 
-# 元の解析メソッドを退避
 original_parse_ready_supplemental = discord.state.ConnectionState.parse_ready_supplemental
 
 def patched_parse_ready_supplemental(self, data):
     """
     Discordから受信したデータ内の各フィールドを検証し、None であれば空のリストに補正するラッパー関数。
+    イミュータブル（変更不能）なマッピングオブジェクトだった場合も自動で辞書に変換してパッチを適用します。
     """
-    if isinstance(data, dict):
-        # 反復処理（iterable）でクラッシュする可能性のある主要なリスト型フィールドを走査
+    if data is not None:
         target_keys = ['pending_payments', 'presences', 'merged_members', 'merged_presences']
         for key in target_keys:
-            # フィールド自体は存在するが値が None (null) になっている場合、空のリストを代入してエラーを防止
-            if data.get(key) is None:
-                data[key] = []
+            try:
+                # 通常の辞書であれば直接 None を空リストに置き換える
+                if data.get(key) is None:
+                    data[key] = []
+            except (TypeError, AttributeError):
+                # 変更不可能なオブジェクト、または dict を直接継承していない場合は
+                # 辞書型としてシャローコピーを再生成し、値を安全に上書きできるように補正
+                try:
+                    data = dict(data)
+                    if data.get(key) is None:
+                        data[key] = []
+                except Exception:
+                    # 万が一辞書変換すらできない不正なオブジェクトの場合は処理をスキップ
+                    pass
+            except Exception:
+                pass
                 
-    # 補正済みのデータを元の解析メソッドに引き渡す
+    # 補正を完了、またはスキップしたデータを元の解析メソッドに引き渡す
     return original_parse_ready_supplemental(self, data)
 
-# 修正したメソッドをライブラリのクラスへ再代入して上書き
+# 修正したメソッドをライブラリのクラスへ再代入して完全に上書き
 discord.state.ConnectionState.parse_ready_supplemental = patched_parse_ready_supplemental
 
 

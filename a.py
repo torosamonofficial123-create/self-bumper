@@ -62,92 +62,96 @@ bot = discord.Client()
 
 async def run_single_command_loop(channel, cmd_info):
     """
-    特定のBotのコマンドを、安定したセッション上で実行する独立並列タスク。
+    コマンドの検索、検知、送信プロセスを完全に可視化した実行ループ。
+    なぜ: コマンドが実行されない原因（見つからないのか、送信で弾かれているのか）を
+    特定するために、あらゆるフェーズで詳細な状況ログを出力します。
     """
     bot_id = cmd_info["bot_id"]
     cmd_name = cmd_info["name"]
     base_delay = cmd_info["interval"]
 
     try:
-        print(f"🚀 タスク起動: Bot({bot_id}) の '/{cmd_name}' コマンド取得を試みます...", flush=True)
+        print(f"🔎 [検索開始] Bot ID: {bot_id} の '/{cmd_name}' コマンドを探索中...", flush=True)
         
-        # なぜ: セキュリティ・セッションの安定化のため、取得処理の直前に僅かなディレイを入れます。
-        await asyncio.sleep(1.0)
+        # ネットワークの衝突を防ぐための分散ウェイト
+        await asyncio.sleep(1.5)
         
-        # チャンネルオブジェクトから対象Botのアプリケーションコマンドをフェッチ
+        # APIから対象Botのコマンド一覧をフェッチ
         commands_list = await channel.application_commands(bot_id)
         
+        # なぜ: コマンドが1つも見つからない場合、Botがサーバーに不在か、スラッシュコマンドを提供していません
         if not commands_list:
-            print(f"⚠️ 警告: Bot({bot_id}) のコマンドリストが空です。Botがサーバーにいないか、コマンドがありません。", file=sys.stderr, flush=True)
+            print(f"❌ [探索失敗] Bot ID: {bot_id} からコマンドを1つも取得できませんでした。（Botがサーバーに存在するか、該当チャンネルでのスラッシュコマンド権限があるか確認してください）", file=sys.stderr, flush=True)
             return
+
+        # デバッグ用: 発見したコマンドの名前をすべてログに出力して可視化
+        found_names = [getattr(c, 'name', 'unknown') for c in commands_list]
+        print(f"📋 [情報] Bot ID: {bot_id} で発見した全コマンド: {found_names}", flush=True)
 
         target_command = discord.utils.get(commands_list, name=cmd_name)
         
         if target_command is None:
-            print(f"❌ 警告: Bot({bot_id}) の中に '/{cmd_name}' という名前のコマンドが見つかりません。", file=sys.stderr, flush=True)
+            print(f"❌ [探索失敗] Bot ID: {bot_id} のコマンドリスト内に、指定された名前 '/{cmd_name}' が存在しません。", file=sys.stderr, flush=True)
             return
 
-        print(f"🎯 コマンド確認成功: Bot({bot_id}) の '/{cmd_name}' を補足しました。配信を開始します。", flush=True)
+        print(f"🎯 [探索成功] コマンド捕捉完了: Bot ID: {bot_id} -> '/{cmd_name}' (ID: {getattr(target_command, 'id', 'N/A')})", flush=True)
 
-        # 初回実行
-        await target_command.send(channel=channel)
-        print(f"✨ 成功: '/{cmd_name}' (Bot: {bot_id}) の初回実行に成功しました。", flush=True)
+        # --- 初回送信フェーズ ---
+        print(f"⚡ [送信直前] チャンネル(ID: {channel.id}) へ '/{cmd_name}' (Bot: {bot_id}) を送信します...", flush=True)
+        res = await target_command.send(channel=channel)
+        print(f"✨ [送信完了確認] '/{cmd_name}' (Bot: {bot_id}) の初回送信メソッドが正常に通過しました。応答オブジェクト: {res}", flush=True)
         
-        # 定期実行ループ
+        # --- 定期ループフェーズ ---
         while True:
-            yuragi = random.uniform(5.0, 15.0)  # なぜ: 短すぎるゆらぎは検知リスクがあるため、少し幅を持たせます
+            yuragi = random.uniform(5.0, 15.0)
             total_delay = base_delay + yuragi
             
-            print(f"⏳ 次の実行まで {total_delay:.2f} 秒待機します (Bot: {bot_id}, /{cmd_name})", flush=True)
+            print(f"⏳ [待機スケジュール] 次の送信まで {total_delay:.2f} 秒待機します (Bot: {bot_id}, コマンド: /{cmd_name})", flush=True)
             await asyncio.sleep(total_delay)
             
-            await target_command.send(channel=channel)
-            print(f"🔥 成功: '/{cmd_name}' (Bot: {bot_id}) を定期ループ実行しました。", flush=True)
+            print(f"⚡ [定期送信直前] '/{cmd_name}' (Bot: {bot_id}) を送信します...", flush=True)
+            res = await target_command.send(channel=channel)
+            print(f"🔥 [定期送信完了確認] '/{cmd_name}' (Bot: {bot_id}) のループ送信メソッドが正常に通過しました。応答オブジェクト: {res}", flush=True)
         
-    except discord.Forbidden:
-        print(f"🛑 権限エラー: Bot({bot_id}) のコマンドを実行する権限がこのチャンネルにありません。", file=sys.stderr, flush=True)
+    except discord.Forbidden as e:
+        print(f"🛑 [エラー: Forbidden] Bot ID: {bot_id} のコマンドを実行する権限がアカウントにありません。チャンネル設定や権限ロール（「アプリコマンドの使用」等）を確認してください。詳細: {e}", file=sys.stderr, flush=True)
     except discord.HTTPException as http_err:
-        print(f"💥 Discord APIエラー (Bot: {bot_id}): {http_err}", file=sys.stderr, flush=True)
+        print(f"💥 [エラー: HTTPException] Discord APIとの通信でエラーが発生しました (Bot: {bot_id}). ステータス: {getattr(http_err, 'status', '不明')}, コード: {getattr(http_err, 'code', '不明')}, メッセージ: {http_err}", file=sys.stderr, flush=True)
     except Exception as e:
-        print(f"🚨 タスク内例外発生 ({cmd_name} / Bot: {bot_id}): {e}", file=sys.stderr, flush=True)
+        print(f"🚨 [エラー: 予期せぬ例外] タスク内でエラーが発生しました (Bot: {bot_id}, コマンド: /{cmd_name}): {e}", file=sys.stderr, flush=True)
         traceback.print_exc(file=sys.stderr)
 
 
 @bot.event
 async def on_ready():
-    """
-    ログイン完了イベント。
-    """
+    """ ログイン完了イベント。 """
     print(f"✅ ログイン完了確認: {bot.user} として正常に接続されました！", flush=True)
     
-    # なぜ: ログイン直後はゲートウェイの内部セッションやキャッシュが完全に同期しきっていないため、
-    # 接続直後のリクエスト送信は高確率で消失、あるいはサーバー側で弾かれます。5秒完全に待機します。
-    print("⏳ セッションの完全な同期を待つため、5秒間待機します...", flush=True)
+    print(f"⏳ 内部キャッシュとセッションの完全同期のため、5秒間待機します...", flush=True)
     await asyncio.sleep(5.0)
     
     channel = bot.get_channel(TARGET_CHANNEL_ID)
     if channel is None:
-        print(f"❌ エラー: チャンネルID {TARGET_CHANNEL_ID} をキャッシュから取得できませんでした。手動でフェッチを試みます...", file=sys.stderr, flush=True)
+        print(f"🔍 [キャッシュミス] チャンネルID {TARGET_CHANNEL_ID} がメモリにありません。APIから直接取得を試みます...", flush=True)
         try:
             channel = await bot.fetch_channel(TARGET_CHANNEL_ID)
         except Exception as e:
-            print(f"🛑 致命的エラー: チャンネルのフェッチに完全に失敗しました。IDが正しいか、Botが該当サーバーにいるか確認してください: {e}", file=sys.stderr, flush=True)
+            print(f"🛑 [致命的エラー] チャンネル情報の取得に完全に失敗しました。IDが正しいか、アカウントがそのサーバーに参加しているか確認してください: {e}", file=sys.stderr, flush=True)
             return
 
-    print(f"📂 対象チャンネルを確認: #{channel.name} (ID: {channel.id})", flush=True)
-    print("🔄 自動送信タスクのスケジュールを開始します...", flush=True)
+    print(f"📂 [ターゲット特定] 配信先チャンネル名: #{getattr(channel, 'name', '不明')} (ID: {channel.id})", flush=True)
+    print("🔄 各コマンドのタスク監視ループを順次スケジュールします...", flush=True)
     
     for cmd_info in COMMANDS_QUEUE:
         asyncio.create_task(run_single_command_loop(channel, cmd_info))
 
-    print("📢 すべてのコマンド監視ループがバックグラウンドで起動しました。", flush=True)
+    print("📢 すべての並行監視タスクがバックグラウンドに登録されました。", flush=True)
 
 
 # ==========================================
 # 4. Webサーバーの設定とメインルーチン
 # ==========================================
 async def handle_health_check(request):
-    """ Renderの生存監視(Health Check)に応答するためのエンドポイント """
     return web.Response(text="Bot is running smoothly", status=200)
 
 async def main():

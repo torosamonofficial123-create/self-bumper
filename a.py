@@ -11,31 +11,13 @@ from aiohttp import web
 # ==========================================
 # 0. モンキーパッチ（メソッドの完全置換アプローチ）
 # ==========================================
-# なぜ: これまでのプロキシや辞書偽装がすべてスルーされた原因は、ライブラリ内部（C拡張等）
-# での型判定が Python 側の継承関係やマジックメソッドを完全に無視して行われているためです。
-# 
-# 解決策として、元の `parse_ready_supplemental` の中身を一切実行させず、
-# クラッシュの原因となる属性（pending_payments 等）を安全な空オブジェクトで初期化する
-# 「完全置換メソッド」に上書きします。これにより、データオブジェクトの型に関わらず
-# TypeError を 100% 回避して接続フェーズを突破させます。
-
 def completely_replaced_parse_ready_supplemental(self, data):
-    """
-    クラッシュの原因となる元の処理を完全に無視し、安全に最低限必要な属性だけを
-    初期化して正常系として終了させる置換関数。
-    """
-    # なぜ: 元の関数(line 1039)で行われている処理は以下の属性へのデータ格納のみです。
-    # ここを安全な空のデータ構造で初期化することで、後続処理に一切影響を与えずエラーを根絶します。
+    """ 元の関数のクラッシュを回避するために安全な空のデータで初期化する置換関数 """
     self.pending_payments = {}
-    
-    # 互換性のために他の関連しうる属性も空のコレクションで安全に初期化
     if not hasattr(self, '_presences'):
         self._presences = {}
-        
-    # 元の関数は値を返さない（Noneを返す）仕様のため、それに合わせます
     return None
 
-# ライブラリの該当メソッドを完全に上書き
 discord.state.ConnectionState.parse_ready_supplemental = completely_replaced_parse_ready_supplemental
 
 
@@ -66,26 +48,10 @@ except ValueError as e:
 # 2. 複数コマンドの設定（データモデル）
 # ==========================================
 COMMANDS_QUEUE = [
-    {
-        "bot_id": 761562078095867916,
-        "name": "up",
-        "interval": 7200
-    },
-    {
-        "bot_id": 903541413298450462,
-        "name": "up",
-        "interval": 3600
-    },
-    {
-        "bot_id": 981314695543783484,
-        "name": "up",
-        "interval": 3600
-    },
-    {
-        "bot_id": 302050872383242240,
-        "name": "bump",
-        "interval": 7200
-    }
+    {"bot_id": 761562078095867916, "name": "up", "interval": 7200},
+    {"bot_id": 903541413298450462, "name": "up", "interval": 3600},
+    {"bot_id": 981314695543783484, "name": "up", "interval": 3600},
+    {"bot_id": 302050872383242240, "name": "bump", "interval": 7200}
 ]
 
 
@@ -95,9 +61,7 @@ COMMANDS_QUEUE = [
 bot = discord.Client()
 
 async def run_single_command_loop(channel, cmd_info):
-    """
-    特定のBotのコマンドを、ランダムなゆらぎを挟みながら独立して実行する並列タスク。
-    """
+    """ 特定のBotのコマンドを、ランダムなゆらぎを挟みながら独立して実行する並列タスク """
     bot_id = cmd_info["bot_id"]
     cmd_name = cmd_info["name"]
     base_delay = cmd_info["interval"]
@@ -137,9 +101,7 @@ async def run_single_command_loop(channel, cmd_info):
 
 @bot.event
 async def on_ready():
-    """
-    ログイン完了イベント。すべての自動送信コマンドをバックグラウンドで並行稼働させます。
-    """
+    """ ログイン完了イベント。すべての自動送信コマンドをバックグラウンドで並行稼働させます。 """
     print(f"✅ ログイン完了確認: {bot.user} として正常に接続されました！", flush=True)
     
     channel = bot.get_channel(TARGET_CHANNEL_ID)
@@ -162,7 +124,12 @@ async def handle_health_check(request):
     return web.Response(text="Bot is running smoothly", status=200)
 
 async def main():
-    """ WebサーバーとDiscord Botを並行稼働させる主処理 """
+    """
+    なぜ: await bot.start() は処理を完全にブロックするため、その下に記述された Web サーバー
+    の開通処理へ到達できず、Render のポートスキャン（No open ports detected）で再起動がループします。
+    WebサーバーとBot起動を asyncio.gather で「同時に、並行して」走らせることで、
+    ポートを即時解放しつつ Bot をバックグラウンドでログインさせます。
+    """
     app = web.Application()
     app.router.add_get("/", handle_health_check)
     
@@ -171,10 +138,16 @@ async def main():
     
     site = web.TCPSite(runner, "0.0.0.0", PORT)
     
+    print(f"🌐 接続待ち受けを開始します (Port: {PORT})", flush=True)
+    await site.start()
+    print("📢 Webサーバーが正常にポートを開放しました。ヘルスチェック準備完了。", flush=True)
+
     try:
-        print(f"🌐 接続待ち受けを開始します (Port: {PORT})", flush=True)
-        await site.start()
-        await bot.start(TOKEN)
+        # なぜ: Webサーバーの待機維持と、Botのログインプロセスをノンブロッキングで並行実行します
+        await asyncio.gather(
+            bot.start(TOKEN),
+            asyncio.Event().wait()  # サーバーを永続的に生存させるための待機
+        )
     except discord.LoginFailure:
         print("エラー: Discordトークンが無効です。環境変数を確認してください。", file=sys.stderr, flush=True)
     except Exception as e:

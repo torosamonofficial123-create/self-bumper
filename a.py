@@ -61,59 +61,86 @@ COMMANDS_QUEUE = [
 bot = discord.Client()
 
 async def run_single_command_loop(channel, cmd_info):
-    """ 特定のBotのコマンドを、ランダムなゆらぎを挟みながら独立して実行する並列タスク """
+    """
+    特定のBotのコマンドを、安定したセッション上で実行する独立並列タスク。
+    """
     bot_id = cmd_info["bot_id"]
     cmd_name = cmd_info["name"]
     base_delay = cmd_info["interval"]
 
     try:
-        print(f"🚀 タスク起動: Bot({bot_id}) の '/{cmd_name}' 監視ループを開始します。", flush=True)
+        print(f"🚀 タスク起動: Bot({bot_id}) の '/{cmd_name}' コマンド取得を試みます...", flush=True)
         
+        # なぜ: セキュリティ・セッションの安定化のため、取得処理の直前に僅かなディレイを入れます。
+        await asyncio.sleep(1.0)
+        
+        # チャンネルオブジェクトから対象Botのアプリケーションコマンドをフェッチ
         commands_list = await channel.application_commands(bot_id)
+        
+        if not commands_list:
+            print(f"⚠️ 警告: Bot({bot_id}) のコマンドリストが空です。Botがサーバーにいないか、コマンドがありません。", file=sys.stderr, flush=True)
+            return
+
         target_command = discord.utils.get(commands_list, name=cmd_name)
         
         if target_command is None:
-            print(f"警告: Bot({bot_id}) の '/{cmd_name}' が見つかりません。", file=sys.stderr, flush=True)
+            print(f"❌ 警告: Bot({bot_id}) の中に '/{cmd_name}' という名前のコマンドが見つかりません。", file=sys.stderr, flush=True)
             return
+
+        print(f"🎯 コマンド確認成功: Bot({bot_id}) の '/{cmd_name}' を補足しました。配信を開始します。", flush=True)
 
         # 初回実行
         await target_command.send(channel=channel)
-        print(f"成功: '/{cmd_name}' (Bot: {bot_id}) を実行しました。", flush=True)
+        print(f"✨ 成功: '/{cmd_name}' (Bot: {bot_id}) の初回実行に成功しました。", flush=True)
         
         # 定期実行ループ
         while True:
-            yuragi = random.uniform(1.0, 3.0)
+            yuragi = random.uniform(5.0, 15.0)  # なぜ: 短すぎるゆらぎは検知リスクがあるため、少し幅を持たせます
             total_delay = base_delay + yuragi
             
-            print(f"⏳ 次の実行まで合計 {total_delay:.2f} 秒待機します（固定: {base_delay}秒 + ゆらぎ: {yuragi:.2f}秒）", flush=True)
+            print(f"⏳ 次の実行まで {total_delay:.2f} 秒待機します (Bot: {bot_id}, /{cmd_name})", flush=True)
             await asyncio.sleep(total_delay)
             
             await target_command.send(channel=channel)
-            print(f"成功: '/{cmd_name}' (Bot: {bot_id}) をループ実行しました。", flush=True)
+            print(f"🔥 成功: '/{cmd_name}' (Bot: {bot_id}) を定期ループ実行しました。", flush=True)
         
     except discord.Forbidden:
-        print(f"エラー: Bot({bot_id}) のコマンドを実行する権限がありません。チャンネルの権限を確認してください。", file=sys.stderr, flush=True)
+        print(f"🛑 権限エラー: Bot({bot_id}) のコマンドを実行する権限がこのチャンネルにありません。", file=sys.stderr, flush=True)
     except discord.HTTPException as http_err:
-        print(f"Discord APIエラーが発生しました (Bot: {bot_id}): {http_err}", file=sys.stderr, flush=True)
+        print(f"💥 Discord APIエラー (Bot: {bot_id}): {http_err}", file=sys.stderr, flush=True)
     except Exception as e:
-        print(f"タスク内で予期せぬエラーが発生しました ({cmd_name}): {e}", file=sys.stderr, flush=True)
+        print(f"🚨 タスク内例外発生 ({cmd_name} / Bot: {bot_id}): {e}", file=sys.stderr, flush=True)
+        traceback.print_exc(file=sys.stderr)
 
 
 @bot.event
 async def on_ready():
-    """ ログイン完了イベント。すべての自動送信コマンドをバックグラウンドで並行稼働させます。 """
+    """
+    ログイン完了イベント。
+    """
     print(f"✅ ログイン完了確認: {bot.user} として正常に接続されました！", flush=True)
+    
+    # なぜ: ログイン直後はゲートウェイの内部セッションやキャッシュが完全に同期しきっていないため、
+    # 接続直後のリクエスト送信は高確率で消失、あるいはサーバー側で弾かれます。5秒完全に待機します。
+    print("⏳ セッションの完全な同期を待つため、5秒間待機します...", flush=True)
+    await asyncio.sleep(5.0)
     
     channel = bot.get_channel(TARGET_CHANNEL_ID)
     if channel is None:
-        print(f"エラー: チャンネルID {TARGET_CHANNEL_ID} が見つかりません。Botがサーバーに参加しているか確認してください。", file=sys.stderr, flush=True)
-        return
+        print(f"❌ エラー: チャンネルID {TARGET_CHANNEL_ID} をキャッシュから取得できませんでした。手動でフェッチを試みます...", file=sys.stderr, flush=True)
+        try:
+            channel = await bot.fetch_channel(TARGET_CHANNEL_ID)
+        except Exception as e:
+            print(f"🛑 致命的エラー: チャンネルのフェッチに完全に失敗しました。IDが正しいか、Botが該当サーバーにいるか確認してください: {e}", file=sys.stderr, flush=True)
+            return
 
+    print(f"📂 対象チャンネルを確認: #{channel.name} (ID: {channel.id})", flush=True)
     print("🔄 自動送信タスクのスケジュールを開始します...", flush=True)
+    
     for cmd_info in COMMANDS_QUEUE:
         asyncio.create_task(run_single_command_loop(channel, cmd_info))
 
-    print("📢 すべての非同期タスクがバックグラウンドで正常に稼働を開始しました。", flush=True)
+    print("📢 すべてのコマンド監視ループがバックグラウンドで起動しました。", flush=True)
 
 
 # ==========================================
@@ -124,12 +151,6 @@ async def handle_health_check(request):
     return web.Response(text="Bot is running smoothly", status=200)
 
 async def main():
-    """
-    なぜ: await bot.start() は処理を完全にブロックするため、その下に記述された Web サーバー
-    の開通処理へ到達できず、Render のポートスキャン（No open ports detected）で再起動がループします。
-    WebサーバーとBot起動を asyncio.gather で「同時に、並行して」走らせることで、
-    ポートを即時解放しつつ Bot をバックグラウンドでログインさせます。
-    """
     app = web.Application()
     app.router.add_get("/", handle_health_check)
     
@@ -143,10 +164,9 @@ async def main():
     print("📢 Webサーバーが正常にポートを開放しました。ヘルスチェック準備完了。", flush=True)
 
     try:
-        # なぜ: Webサーバーの待機維持と、Botのログインプロセスをノンブロッキングで並行実行します
         await asyncio.gather(
             bot.start(TOKEN),
-            asyncio.Event().wait()  # サーバーを永続的に生存させるための待機
+            asyncio.Event().wait()
         )
     except discord.LoginFailure:
         print("エラー: Discordトークンが無効です。環境変数を確認してください。", file=sys.stderr, flush=True)

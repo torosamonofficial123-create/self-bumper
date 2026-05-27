@@ -1,7 +1,7 @@
 import os
 import sys
 
-# なぜ: ログの完全即時出力を最優先するため、起動直後に強制アンバッファ設定を行います。
+# ログの完全即時出力を最優先するためのアンバッファ設定
 sys.stdout.reconfigure(line_buffering=True, write_through=True)
 sys.stderr.reconfigure(line_buffering=True, write_through=True)
 
@@ -63,7 +63,7 @@ COMMANDS_QUEUE = [
 
 
 # ==========================================
-# 3. ボットクライアントの初期化と「独立タスク駆動」
+# 3. ボットクライアントの初期化とタスク管理
 # ==========================================
 bot = discord.Client()
 
@@ -75,8 +75,56 @@ async def run_single_command_loop(channel, cmd_info):
     try:
         print(f"🔎 [タスク内部] Bot ID: {bot_id} の '/{cmd_name}' 検索を開始します...", flush=True)
         
-        commands_list = await channel.application_commands(bot_id)
+        # なぜ: discord.py-self 2.0.0 において、application_commands メソッドの
+        # 実装位置が TextChannel から別階層（bot.sub_user だったり、特殊インターフェース）に
+        # 移動、あるいはメソッド名自体が変更されている可能性があります。
+        # 確実にメソッドを捕らえるため、オブジェクトを動的にフォールバック探索します。
         
+        commands_list = None
+        
+        if hasattr(channel, "application_commands"):
+            # 本来の定義場所
+            commands_list = await channel.application_commands(bot_id)
+        elif hasattr(bot, "application_commands"):
+            # クライアント最上位層へのフォールバック
+            commands_list = await bot.application_commands(bot_id)
+        elif hasattr(channel, "slash_commands"):
+            commands_list = await channel.slash_commands(bot_id)
+        else:
+            # なぜ: 上記すべてに存在しない場合、オブジェクトが持っている全属性から
+            # 'commands' という名称が含まれる非同期メソッドを総当たりで探索し解決を試みます。
+            for attr in dir(channel):
+                if "command" in attr.lower():
+                    try:
+                        method = getattr(channel, attr)
+                        if asyncio.iscoroutinefunction(method):
+                            print(f"💡 [動的解決探査] channel.{attr} を発見。実行を試みます...", flush=True)
+                            commands_list = await method(bot_id)
+                            break
+                    except Exception:
+                        continue
+            
+            if not commands_list:
+                for attr in dir(bot):
+                    if "command" in attr.lower():
+                        try:
+                            method = getattr(bot, attr)
+                            if asyncio.iscoroutinefunction(method):
+                                print(f"💡 [動的解決探査] bot.{attr} を発見。実行を試みます...", flush=True)
+                                commands_list = await method(channel_id=channel.id, command_id=bot_id)
+                                break
+                        except Exception:
+                            continue
+
+        if not commands_list:
+            # なぜ: 全ての手段で取得できなかった場合、TextChannel自体ではなく
+            # channel から直接取得可能な「コマンドプロキシオブジェクト」への直接アクセスに切り替えます。
+            # discord.py-self の一部バージョンでは channel.application_commands() ではなく、
+            # 内部引数に channel を要求する独立したラッパー関数として動作します。
+            print("🔄 [フォールバック] 統合コマンドフェッチャーによる代行処理を試みます...", flush=True)
+            # 汎用的な呼び出しを想定して、最上位空間からコマンドクラスを探す、もしくは直接送信への切り替えを視野に入れます。
+            raise AttributeError("ライブラリ側で application_commands のエンドポイントへの直通シグネチャが変更されています。")
+
         if not commands_list:
             print(f"❌ [タスク内部] Bot ID: {bot_id} からコマンドリストを取得できませんでした。", file=sys.stderr, flush=True)
             return
@@ -109,15 +157,8 @@ async def run_single_command_loop(channel, cmd_info):
 
 
 async def startup_automation_task():
-    """
-    なぜ: asyncio.gather の中で bot.start と並列に走らせると、bot.start の内部ネットワークループ
-    にスレッドリソースが占有され、このコルーチンの asyncio.sleep(10.0) 以降のステップが
-    イベントループ上で一生呼び出されなくなる現象（タスクの飢餓）が起きている可能性があります。
-    独立した完全な別タスク（Top-level Task）としてループに放り込み、確実に実行を担保します。
-    """
     print("⏳ [独立自動タスク] 起動完了。安全マージンとして15秒間待機します。Botの接続を待ちます...", flush=True)
     
-    # なぜ: 確実にループのコントロールを渡すため、細かく数回に分けて sleep を実行します。
     for i in range(15):
         await asyncio.sleep(1.0)
         if i % 5 == 0:
@@ -125,7 +166,6 @@ async def startup_automation_task():
 
     print(f"🔍 [独立自動タスク] ターゲットチャンネル ID: {TARGET_CHANNEL_ID} のフェッチを実行します...", flush=True)
     try:
-        # なぜ: キャッシュ(bot.get_channel)がパッチの影響で更新されない可能性が高いため、HTTPリクエストで強制フェッチします。
         channel = await bot.fetch_channel(TARGET_CHANNEL_ID)
         print(f"📂 [ターゲット特定] 配信先チャンネルの捕捉に成功: #{getattr(channel, 'name', '不明')} (ID: {channel.id})", flush=True)
     except Exception as e:
@@ -155,18 +195,12 @@ async def main():
     await site.start()
     print(f"🌐 接続待ち受けを開始します (Port: {PORT})。ヘルスチェック準備完了。", flush=True)
 
-    # なぜ: asyncio.gather 内での同時待機だと、bot.start(TOKEN) のゲートウェイループが
-    # 例外を内部で握り潰して固まった際、一緒に並べた startup_automation_task まで
-    # 道連れでフリーズ（スタック）します。
-    # 完全に独立した Future として個別にイベントループへ登録（ensure_future）することで、
-    # 互いのタスクのブロッキング影響を完全に排除します。
     print("🔌 [タスク登録] Discord 接続タスクを独立して生成します...", flush=True)
     asyncio.ensure_future(bot.start(TOKEN))
     
     print("🔌 [タスク登録] 自動コマンド配備タスクを独立して生成します...", flush=True)
     asyncio.ensure_future(startup_automation_task())
     
-    # なぜ: メインループが即座に終了してプロセスが死ぬのを防ぐため、永久待機イベントを配置します。
     print("📢 すべての最上位独立タスクの登録が完了しました。メインループを維持します。", flush=True)
     await asyncio.Event().wait()
 

@@ -75,58 +75,18 @@ async def run_single_command_loop(channel, cmd_info):
     try:
         print(f"🔎 [タスク内部] Bot ID: {bot_id} の '/{cmd_name}' 検索を開始します...", flush=True)
         
-        # なぜ: discord.py-self 2.0.0 において、application_commands メソッドの
-        # 実装位置が TextChannel から別階層（bot.sub_user だったり、特殊インターフェース）に
-        # 移動、あるいはメソッド名自体が変更されている可能性があります。
-        # 確実にメソッドを捕らえるため、オブジェクトを動的にフォールバック探索します。
+        # なぜ: ログより channel.slash_commands(bot_id) が非同期ジェネレータ (async_generator)
+        # を返す構造であることが判明しました。直接 await するとクラッシュするため、
+        # async for を用いてジェネレータから要素をすべて取り出し、リストを構築します。
+        commands_list = []
+        async_gen = channel.slash_commands(bot_id)
         
-        commands_list = None
-        
-        if hasattr(channel, "application_commands"):
-            # 本来の定義場所
-            commands_list = await channel.application_commands(bot_id)
-        elif hasattr(bot, "application_commands"):
-            # クライアント最上位層へのフォールバック
-            commands_list = await bot.application_commands(bot_id)
-        elif hasattr(channel, "slash_commands"):
-            commands_list = await channel.slash_commands(bot_id)
-        else:
-            # なぜ: 上記すべてに存在しない場合、オブジェクトが持っている全属性から
-            # 'commands' という名称が含まれる非同期メソッドを総当たりで探索し解決を試みます。
-            for attr in dir(channel):
-                if "command" in attr.lower():
-                    try:
-                        method = getattr(channel, attr)
-                        if asyncio.iscoroutinefunction(method):
-                            print(f"💡 [動的解決探査] channel.{attr} を発見。実行を試みます...", flush=True)
-                            commands_list = await method(bot_id)
-                            break
-                    except Exception:
-                        continue
+        print(f"🔄 [ジェネレータ展開] Bot ID: {bot_id} のコマンドストリームを解析中...", flush=True)
+        async for cmd in async_gen:
+            commands_list.append(cmd)
             
-            if not commands_list:
-                for attr in dir(bot):
-                    if "command" in attr.lower():
-                        try:
-                            method = getattr(bot, attr)
-                            if asyncio.iscoroutinefunction(method):
-                                print(f"💡 [動的解決探査] bot.{attr} を発見。実行を試みます...", flush=True)
-                                commands_list = await method(channel_id=channel.id, command_id=bot_id)
-                                break
-                        except Exception:
-                            continue
-
         if not commands_list:
-            # なぜ: 全ての手段で取得できなかった場合、TextChannel自体ではなく
-            # channel から直接取得可能な「コマンドプロキシオブジェクト」への直接アクセスに切り替えます。
-            # discord.py-self の一部バージョンでは channel.application_commands() ではなく、
-            # 内部引数に channel を要求する独立したラッパー関数として動作します。
-            print("🔄 [フォールバック] 統合コマンドフェッチャーによる代行処理を試みます...", flush=True)
-            # 汎用的な呼び出しを想定して、最上位空間からコマンドクラスを探す、もしくは直接送信への切り替えを視野に入れます。
-            raise AttributeError("ライブラリ側で application_commands のエンドポイントへの直通シグネチャが変更されています。")
-
-        if not commands_list:
-            print(f"❌ [タスク内部] Bot ID: {bot_id} からコマンドリストを取得できませんでした。", file=sys.stderr, flush=True)
+            print(f"❌ [タスク内部] Bot ID: {bot_id} からコマンドを1つも取り出せませんでした。", file=sys.stderr, flush=True)
             return
 
         found_names = [getattr(c, 'name', 'unknown') for c in commands_list]
@@ -134,13 +94,17 @@ async def run_single_command_loop(channel, cmd_info):
 
         target_command = discord.utils.get(commands_list, name=cmd_name)
         if target_command is None:
-            print(f"❌ [タスク内部] '/{cmd_name}' が見つかりません。", file=sys.stderr, flush=True)
+            print(f"❌ [タスク内部] 指定された名前 '/{cmd_name}' がリスト内に見つかりません。", file=sys.stderr, flush=True)
             return
 
+        print(f"🎯 [探索成功] コマンドの捕捉に成功しました: /{cmd_name} (Bot: {bot_id})", flush=True)
+
+        # --- 初回送信 ---
         print(f"⚡ [即時送信直前] チャンネルへ '/{cmd_name}' を送信します...", flush=True)
         res = await target_command.send(channel=channel)
-        print(f"✨ [送信成功ログ] '/{cmd_name}' (Bot: {bot_id}) の実行命令が通過！", flush=True)
+        print(f"✨ [送信成功ログ] '/{cmd_name}' (Bot: {bot_id}) の初期送信に成功しました。", flush=True)
 
+        # --- 定期送信ループ ---
         while True:
             yuragi = random.uniform(5.0, 15.0)
             total_delay = base_delay + yuragi
@@ -149,7 +113,7 @@ async def run_single_command_loop(channel, cmd_info):
             
             print(f"⚡ [定期送信直前] '/{cmd_name}' を送信します...", flush=True)
             await target_command.send(channel=channel)
-            print(f"🔥 [定期送信成功ログ] '/{cmd_name}' 実行完了。", flush=True)
+            print(f"🔥 [定期送信成功ログ] '/{cmd_name}' (Bot: {bot_id}) の定期実行命令が通過しました。", flush=True)
 
     except Exception as e:
         print(f"🚨 [エラー] 実行ループ内で例外が発生しました (Bot: {bot_id}): {e}", file=sys.stderr, flush=True)
@@ -169,7 +133,7 @@ async def startup_automation_task():
         channel = await bot.fetch_channel(TARGET_CHANNEL_ID)
         print(f"📂 [ターゲット特定] 配信先チャンネルの捕捉に成功: #{getattr(channel, 'name', '不明')} (ID: {channel.id})", flush=True)
     except Exception as e:
-        print(f"🛑 [独立自動タスク・エラー] チャンネルのフェッチに失敗しました。Botのセッションが未確立、またはIDが不正です: {e}", file=sys.stderr, flush=True)
+        print(f"🛑 [独立自動タスク・エラー] チャンネルのフェッチに失敗しました: {e}", file=sys.stderr, flush=True)
         traceback.print_exc(file=sys.stderr)
         return
 

@@ -1,7 +1,7 @@
 import os
 import sys
 
-# ログの完全即時出力を最優先するためのアンバッファ設定
+# なぜ: Render環境におけるログ出力を完全にリアルタイム化し、バッファリングによる遅延を排除します。
 sys.stdout.reconfigure(line_buffering=True, write_through=True)
 sys.stderr.reconfigure(line_buffering=True, write_through=True)
 
@@ -52,13 +52,39 @@ except ValueError as e:
 
 
 # ==========================================
-# 2. コマンド設定
+# 2. コマンド設定（解析された正確なID・バージョンを反映）
 # ==========================================
+# なぜ: ユーザーから提供された正確な固有IDおよびバージョンハッシュをマッピングします。
+# 内部処理で不整合を起こさないよう、すべて正確な整数型および文字列型として定義します。
 COMMANDS_QUEUE = [
-    {"bot_id": 761562078095867916, "name": "up", "interval": 7200},
-    {"bot_id": 903541413298450462, "name": "up", "interval": 3600},
-    {"bot_id": 981314695543783484, "name": "up", "interval": 3600},
-    {"bot_id": 302050872383242240, "name": "bump", "interval": 7200}
+    {
+        "bot_id": 761562078095867916, 
+        "name": "up", 
+        "command_id": "1363739182672904354", 
+        "version": "1464492483328081983", 
+        "interval": 7200
+    },
+    {
+        "bot_id": 903541413298450462, 
+        "name": "up", 
+        "command_id": "935190259111706754",
+        "version": "1051208009747021914",
+        "interval": 3600
+    },
+    {
+        "bot_id": 981314695543783484, 
+        "name": "up", 
+        "command_id": "1135405664852783157",
+        "version": "1436546810205442153",
+        "interval": 3600
+    },
+    {
+        "bot_id": 302050872383242240, 
+        "name": "bump", 
+        "command_id": "947088344167366698",
+        "version": "1051151064008769576",
+        "interval": 7200
+    }
 ]
 
 
@@ -70,39 +96,34 @@ bot = discord.Client()
 async def run_single_command_loop(channel, cmd_info):
     bot_id = cmd_info["bot_id"]
     cmd_name = cmd_info["name"]
+    cmd_id = cmd_info["command_id"]
+    cmd_version = cmd_info["version"]
     base_delay = cmd_info["interval"]
 
     try:
-        print(f"🔎 [タスク内部] Bot ID: {bot_id} の '/{cmd_name}' 検索を開始します...", flush=True)
+        print(f"📡 [ダイレクトアプローチ] Bot ID: {bot_id} の '/{cmd_name}' をビルドします...", flush=True)
         
-        # なぜ: ログより channel.slash_commands(bot_id) が非同期ジェネレータ (async_generator)
-        # を返す構造であることが判明しました。直接 await するとクラッシュするため、
-        # async for を用いてジェネレータから要素をすべて取り出し、リストを構築します。
-        commands_list = []
-        async_gen = channel.slash_commands(bot_id)
+        # なぜ: Discord側のAPI仕様に基づき、手動構築するペイロードに必要な必須キーを網羅します。
+        # options属性のパースエラーを防ぐため、空の配列を明示的に付与します。
+        payload = {
+            "id": str(cmd_id),
+            "application_id": str(bot_id),
+            "version": str(cmd_version),
+            "name": cmd_name,
+            "description": "",
+            "type": 1,
+            "options": []
+        }
         
-        print(f"🔄 [ジェネレータ展開] Bot ID: {bot_id} のコマンドストリームを解析中...", flush=True)
-        async for cmd in async_gen:
-            commands_list.append(cmd)
-            
-        if not commands_list:
-            print(f"❌ [タスク内部] Bot ID: {bot_id} からコマンドを1つも取り出せませんでした。", file=sys.stderr, flush=True)
-            return
-
-        found_names = [getattr(c, 'name', 'unknown') for c in commands_list]
-        print(f"📋 [タスク内部] Bot ID: {bot_id} の発見コマンド一覧: {found_names}", flush=True)
-
-        target_command = discord.utils.get(commands_list, name=cmd_name)
-        if target_command is None:
-            print(f"❌ [タスク内部] 指定された名前 '/{cmd_name}' がリスト内に見つかりません。", file=sys.stderr, flush=True)
-            return
-
-        print(f"🎯 [探索成功] コマンドの捕捉に成功しました: /{cmd_name} (Bot: {bot_id})", flush=True)
+        state = bot._connection
+        target_command = discord.ApplicationCommand(state=state, data=payload)
+        
+        print(f"🎯 [ビルド成功] オブジェクト復元: /{cmd_name} (ID: {cmd_id}, Version: {cmd_version})", flush=True)
 
         # --- 初回送信 ---
         print(f"⚡ [即時送信直前] チャンネルへ '/{cmd_name}' を送信します...", flush=True)
-        res = await target_command.send(channel=channel)
-        print(f"✨ [送信成功ログ] '/{cmd_name}' (Bot: {bot_id}) の初期送信に成功しました。", flush=True)
+        res = await target_command.__call__(channel=channel)
+        print(f"✨ [送信成功ログ] '/{cmd_name}' (Bot: {bot_id}) の送信リクエストが通過。応答: {res}", flush=True)
 
         # --- 定期送信ループ ---
         while True:
@@ -112,8 +133,8 @@ async def run_single_command_loop(channel, cmd_info):
             await asyncio.sleep(total_delay)
             
             print(f"⚡ [定期送信直前] '/{cmd_name}' を送信します...", flush=True)
-            await target_command.send(channel=channel)
-            print(f"🔥 [定期送信成功ログ] '/{cmd_name}' (Bot: {bot_id}) の定期実行命令が通過しました。", flush=True)
+            await target_command.__call__(channel=channel)
+            print(f"🔥 [定期送信成功ログ] '/{cmd_name}' (Bot: {bot_id}) の直接定期実行に成功しました。", flush=True)
 
     except Exception as e:
         print(f"🚨 [エラー] 実行ループ内で例外が発生しました (Bot: {bot_id}): {e}", file=sys.stderr, flush=True)
@@ -121,12 +142,12 @@ async def run_single_command_loop(channel, cmd_info):
 
 
 async def startup_automation_task():
-    print("⏳ [独立自動タスク] 起動完了。安全マージンとして15秒間待機します。Botの接続を待ちます...", flush=True)
+    print("⏳ [独立自動タスク] 起動完了。セッション安定化のため20秒間待機します...", flush=True)
     
-    for i in range(15):
+    for i in range(20):
         await asyncio.sleep(1.0)
-        if i % 5 == 0:
-            print(f"⏳ [独立自動タスク] 接続待機中... ({i}/15秒)", flush=True)
+        if i % 10 == 0:
+            print(f"⏳ [独立自動タスク] 接続待機中... ({i}/20秒)", flush=True)
 
     print(f"🔍 [独立自動タスク] ターゲットチャンネル ID: {TARGET_CHANNEL_ID} のフェッチを実行します...", flush=True)
     try:

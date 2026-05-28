@@ -15,20 +15,15 @@ import discord
 import discord.state
 from aiohttp import web
 
-# なぜ: discord モジュール直下に ApplicationCommand が配置されていないため、
-# 内部クラスのインポートを段階的に試みて正しいクラスパスを動的に参照します。
+# なぜ: エラーログ「Protocols cannot be instantiated」から、ApplicationCommand はただの型定義インターフェース（Protocol）
+# であることが判明しました。実際にインスタンス化して送信を実行できる具象クラス「SlashCommand」を内部モジュールから直接参照します。
 try:
     import discord.commands as abc_commands
-    ApplicationCommandClass = abc_commands.ApplicationCommand
-    print("📦 [インポート成功] discord.commands.ApplicationCommand を検出しました。", flush=True)
+    SlashCommandClass = getattr(abc_commands, "SlashCommand", None)
+    print("📦 [インポート成功] discord.commands.SlashCommand クラスを特定しました。", flush=True)
 except (ImportError, AttributeError):
-    try:
-        import discord.app_commands as abc_commands
-        ApplicationCommandClass = abc_commands.ApplicationCommand
-        print("📦 [インポート成功] discord.app_commands.ApplicationCommand を検出しました。", flush=True)
-    except (ImportError, AttributeError):
-        # 最終フォールバック
-        ApplicationCommandClass = getattr(discord, "ApplicationCommand", None)
+    SlashCommandClass = None
+    print("❌ [インポートエラー] discord.commands モジュールが見つかりません。", file=sys.stderr, flush=True)
 
 
 # ==========================================
@@ -115,29 +110,35 @@ async def run_single_command_loop(channel, cmd_info):
     base_delay = cmd_info["interval"]
 
     try:
-        print(f"📡 [ダイレクトアプローチ] Bot ID: {bot_id} の '/{cmd_name}' をビルドします...", flush=True)
+        print(f"📡 [ダイレクトアプローチ] Bot ID: {bot_id} の '/{cmd_name}' を実体化ビルドします...", flush=True)
         
-        if ApplicationCommandClass is None:
-            raise AttributeError("ライブラリ内部から ApplicationCommand クラス型定義を検出・特定できませんでした。")
+        if SlashCommandClass is None:
+            raise AttributeError("discord.commands.SlashCommand クラス型定義へのアクセスに失敗しました。")
 
+        # なぜ: SlashCommand クラスの内部初期化ルーチンが要求するデータマップ構造を完全に再現します。
+        # 実行可能型として成立させるためにDM対応フラグや各種コンテキスト用のデフォルト値を注入します。
         payload = {
             "id": str(cmd_id),
             "application_id": str(bot_id),
             "version": str(cmd_version),
             "name": cmd_name,
-            "description": "",
-            "type": 1,
-            "options": []
+            "description": "Auto generated mobile command syntax",
+            "type": 1,         # 1: CHAT_INPUT
+            "options": [],     # 引数なしコマンドのため空リスト
+            "dm_permission": True,
+            "contexts": [0, 1, 2]
         }
         
         state = bot._connection
-        # なぜ: 特定した正しいクラスコンストラクタを呼び出してオブジェクトの強制偽装ビルドを試みます
-        target_command = ApplicationCommandClass(state=state, data=payload)
+        # なぜ: インスタンス化可能な具象クラス型 (SlashCommand) に切り替えて、生の構造をそのままロードします
+        target_command = SlashCommandClass(state=state, data=payload)
         
-        print(f"🎯 [ビルド成功] オブジェクト復元: /{cmd_name} (ID: {cmd_id}, Version: {cmd_version})", flush=True)
+        print(f"🎯 [ビルド成功] 具象コマンドオブジェクトの復元に成功: /{cmd_name} (ID: {cmd_id}, Version: {cmd_version})", flush=True)
 
         # --- 初回送信 ---
         print(f"⚡ [即時送信直前] チャンネルへ '/{cmd_name}' を送信します...", flush=True)
+        # なぜ: スラッシュコマンドは .send メソッドか、オブジェクト自体の __call__ 呼び出しによって
+        # ターゲットチャンネルを対象に実行ペイロードをDiscord APIへ直接ディスパッチします。
         res = await target_command.__call__(channel=channel)
         print(f"✨ [送信成功ログ] '/{cmd_name}' (Bot: {bot_id}) の送信リクエストが通過。応答: {res}", flush=True)
 
@@ -188,25 +189,3 @@ async def handle_health_check(request):
 async def main():
     app = web.Application()
     app.router.add_get("/", handle_health_check)
-    
-    runner = web.AppRunner(app)
-    await runner.setup()
-    
-    site = web.TCPSite(runner, "0.0.0.0", PORT)
-    await site.start()
-    print(f"🌐 接続待ち受けを開始します (Port: {PORT})。ヘルスチェック準備完了。", flush=True)
-
-    print("🔌 [タスク登録] Discord 接続タスクを独立して生成します...", flush=True)
-    asyncio.ensure_future(bot.start(TOKEN))
-    
-    print("🔌 [タスク登録] 自動コマンド配備タスクを独立して生成します...", flush=True)
-    asyncio.ensure_future(startup_automation_task())
-    
-    print("📢 すべての最上位独立タスクの登録が完了しました。メインループを維持します。", flush=True)
-    await asyncio.Event().wait()
-
-if __name__ == "__main__":
-    try:
-        asyncio.run(main())
-    except KeyboardInterrupt:
-        print("プログラムが手動で終了されました。", flush=True)

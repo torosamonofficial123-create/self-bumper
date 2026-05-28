@@ -15,6 +15,22 @@ import discord
 import discord.state
 from aiohttp import web
 
+# なぜ: discord モジュール直下に ApplicationCommand が配置されていないため、
+# 内部クラスのインポートを段階的に試みて正しいクラスパスを動的に参照します。
+try:
+    import discord.commands as abc_commands
+    ApplicationCommandClass = abc_commands.ApplicationCommand
+    print("📦 [インポート成功] discord.commands.ApplicationCommand を検出しました。", flush=True)
+except (ImportError, AttributeError):
+    try:
+        import discord.app_commands as abc_commands
+        ApplicationCommandClass = abc_commands.ApplicationCommand
+        print("📦 [インポート成功] discord.app_commands.ApplicationCommand を検出しました。", flush=True)
+    except (ImportError, AttributeError):
+        # 最終フォールバック
+        ApplicationCommandClass = getattr(discord, "ApplicationCommand", None)
+
+
 # ==========================================
 # 0. モンキーパッチ
 # ==========================================
@@ -52,10 +68,8 @@ except ValueError as e:
 
 
 # ==========================================
-# 2. コマンド設定（解析された正確なID・バージョンを反映）
+# 2. コマンド設定
 # ==========================================
-# なぜ: ユーザーから提供された正確な固有IDおよびバージョンハッシュをマッピングします。
-# 内部処理で不整合を起こさないよう、すべて正確な整数型および文字列型として定義します。
 COMMANDS_QUEUE = [
     {
         "bot_id": 761562078095867916, 
@@ -103,8 +117,9 @@ async def run_single_command_loop(channel, cmd_info):
     try:
         print(f"📡 [ダイレクトアプローチ] Bot ID: {bot_id} の '/{cmd_name}' をビルドします...", flush=True)
         
-        # なぜ: Discord側のAPI仕様に基づき、手動構築するペイロードに必要な必須キーを網羅します。
-        # options属性のパースエラーを防ぐため、空の配列を明示的に付与します。
+        if ApplicationCommandClass is None:
+            raise AttributeError("ライブラリ内部から ApplicationCommand クラス型定義を検出・特定できませんでした。")
+
         payload = {
             "id": str(cmd_id),
             "application_id": str(bot_id),
@@ -116,7 +131,8 @@ async def run_single_command_loop(channel, cmd_info):
         }
         
         state = bot._connection
-        target_command = discord.ApplicationCommand(state=state, data=payload)
+        # なぜ: 特定した正しいクラスコンストラクタを呼び出してオブジェクトの強制偽装ビルドを試みます
+        target_command = ApplicationCommandClass(state=state, data=payload)
         
         print(f"🎯 [ビルド成功] オブジェクト復元: /{cmd_name} (ID: {cmd_id}, Version: {cmd_version})", flush=True)
 

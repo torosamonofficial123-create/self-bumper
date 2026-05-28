@@ -15,7 +15,6 @@ import discord
 import discord.state
 from aiohttp import web
 
-# なぜ: クラス空間の動的ロードを行います。
 try:
     import discord.commands as abc_commands
     SlashCommandClass = getattr(abc_commands, "SlashCommand", None)
@@ -132,8 +131,12 @@ async def run_single_command_loop(channel, cmd_info):
         print(f"🎯 [ビルド成功] 具象コマンドオブジェクトの復元に成功: /{cmd_name} (ID: {cmd_id}, Version: {cmd_version})", flush=True)
 
         # --- 初回送信 ---
-        print(f"⚡ [即時送信直前] チャンネルへ '/{cmd_name}' を送信します...", flush=True)
-        res = await target_command.__call__(channel=channel)
+        print(f"⚡ [即時送信直前] チャンネルへ '/{cmd_name}' を位置引数経由で直接投入します...", flush=True)
+        
+        # なぜ: ライブラリの内部実装（commands.py:623）において、引数は `super().__call__(*self._parse_kwargs(kwargs), channel)`
+        # と処理されるため、キーワード引数（channel=channel）で渡すと末尾の位置引数が欠落して TypeError になります。
+        # 代わりに、オブジェクトインスタンスをダイレクトに呼び出すか、第一位置引数として channel を直接流し込みます。
+        res = await target_command(channel)
         print(f"✨ [送信成功ログ] '/{cmd_name}' (Bot: {bot_id}) の送信リクエストが通過。応答: {res}", flush=True)
 
         # --- 定期送信ループ ---
@@ -144,7 +147,7 @@ async def run_single_command_loop(channel, cmd_info):
             await asyncio.sleep(total_delay)
             
             print(f"⚡ [定期送信直前] '/{cmd_name}' を送信します...", flush=True)
-            await target_command.__call__(channel=channel)
+            await target_command(channel)
             print(f"🔥 [定期送信成功ログ] '/{cmd_name}' (Bot: {bot_id}) の直接定期実行に成功しました。", flush=True)
 
     except Exception as e:
@@ -181,8 +184,6 @@ async def handle_health_check(request):
     return web.Response(text="Bot is running smoothly", status=200)
 
 async def main():
-    # なぜ: Render環境で「Application exited early」により終了する問題を防止するため、
-    # aiohttp サーバー自体の実行ライフサイクルと同一のメインタスク空間を強固に構築します。
     app = web.Application()
     app.router.add_get("/", handle_health_check)
     
@@ -191,7 +192,7 @@ async def main():
     
     site = web.TCPSite(runner, "0.0.0.0", PORT)
     await site.start()
-    print(f"🌐 接続待ち受けを開始しました (Port: {PORT})。ヘルスチェック準備完了。", flush=True)
+    print(f"🌐 接続待ち受けを開始します (Port: {PORT})。ヘルスチェック準備完了。", flush=True)
 
     print("🔌 [タスク登録] Discord 接続タスクをイベントループに投入...", flush=True)
     asyncio.create_task(bot.start(TOKEN))
@@ -201,8 +202,6 @@ async def main():
     
     print("📢 すべての非同期コルーチンが起動しました。永続スリープに入ります。", flush=True)
     
-    # なぜ: asyncio.Event().wait() のみだとシグナルや特定環境下で早期復帰して終了する可能性があるため、
-    # 意図的な無限非同期ウェイトループを配置して、プロセスの早期離脱を100%遮断します。
     while True:
         await asyncio.sleep(3600)
 

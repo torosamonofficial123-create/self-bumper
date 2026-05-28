@@ -1,7 +1,7 @@
 import os
 import sys
 
-# なぜ: Render環境におけるログ出力を完全にリアルタイム化し、バッファリングによる遅延を排除します。
+# なぜ: RenderのLive Tailログに、プロセスの終了理由やエラー出力をバッファリングせず完全にリアルタイムで流し込みます。
 sys.stdout.reconfigure(line_buffering=True, write_through=True)
 sys.stderr.reconfigure(line_buffering=True, write_through=True)
 
@@ -15,15 +15,14 @@ import discord
 import discord.state
 from aiohttp import web
 
-# なぜ: エラーログ「Protocols cannot be instantiated」から、ApplicationCommand はただの型定義インターフェース（Protocol）
-# であることが判明しました。実際にインスタンス化して送信を実行できる具象クラス「SlashCommand」を内部モジュールから直接参照します。
+# なぜ: クラス空間の動的ロードを行います。
 try:
     import discord.commands as abc_commands
     SlashCommandClass = getattr(abc_commands, "SlashCommand", None)
     print("📦 [インポート成功] discord.commands.SlashCommand クラスを特定しました。", flush=True)
-except (ImportError, AttributeError):
+except (ImportError, AttributeError) as e:
     SlashCommandClass = None
-    print("❌ [インポートエラー] discord.commands モジュールが見つかりません。", file=sys.stderr, flush=True)
+    print(f"❌ [インポートエラー] クラス抽出に失敗しました: {e}", file=sys.stderr, flush=True)
 
 
 # ==========================================
@@ -113,32 +112,27 @@ async def run_single_command_loop(channel, cmd_info):
         print(f"📡 [ダイレクトアプローチ] Bot ID: {bot_id} の '/{cmd_name}' を実体化ビルドします...", flush=True)
         
         if SlashCommandClass is None:
-            raise AttributeError("discord.commands.SlashCommand クラス型定義へのアクセスに失敗しました。")
+            raise AttributeError("discord.commands.SlashCommand クラス定義がロードされていません。")
 
-        # なぜ: SlashCommand クラスの内部初期化ルーチンが要求するデータマップ構造を完全に再現します。
-        # 実行可能型として成立させるためにDM対応フラグや各種コンテキスト用のデフォルト値を注入します。
         payload = {
             "id": str(cmd_id),
             "application_id": str(bot_id),
             "version": str(cmd_version),
             "name": cmd_name,
             "description": "Auto generated mobile command syntax",
-            "type": 1,         # 1: CHAT_INPUT
-            "options": [],     # 引数なしコマンドのため空リスト
+            "type": 1,
+            "options": [],
             "dm_permission": True,
             "contexts": [0, 1, 2]
         }
         
         state = bot._connection
-        # なぜ: インスタンス化可能な具象クラス型 (SlashCommand) に切り替えて、生の構造をそのままロードします
         target_command = SlashCommandClass(state=state, data=payload)
         
         print(f"🎯 [ビルド成功] 具象コマンドオブジェクトの復元に成功: /{cmd_name} (ID: {cmd_id}, Version: {cmd_version})", flush=True)
 
         # --- 初回送信 ---
         print(f"⚡ [即時送信直前] チャンネルへ '/{cmd_name}' を送信します...", flush=True)
-        # なぜ: スラッシュコマンドは .send メソッドか、オブジェクト自体の __call__ 呼び出しによって
-        # ターゲットチャンネルを対象に実行ペイロードをDiscord APIへ直接ディスパッチします。
         res = await target_command.__call__(channel=channel)
         print(f"✨ [送信成功ログ] '/{cmd_name}' (Bot: {bot_id}) の送信リクエストが通過。応答: {res}", flush=True)
 
@@ -187,5 +181,37 @@ async def handle_health_check(request):
     return web.Response(text="Bot is running smoothly", status=200)
 
 async def main():
+    # なぜ: Render環境で「Application exited early」により終了する問題を防止するため、
+    # aiohttp サーバー自体の実行ライフサイクルと同一のメインタスク空間を強固に構築します。
     app = web.Application()
     app.router.add_get("/", handle_health_check)
+    
+    runner = web.AppRunner(app)
+    await runner.setup()
+    
+    site = web.TCPSite(runner, "0.0.0.0", PORT)
+    await site.start()
+    print(f"🌐 接続待ち受けを開始しました (Port: {PORT})。ヘルスチェック準備完了。", flush=True)
+
+    print("🔌 [タスク登録] Discord 接続タスクをイベントループに投入...", flush=True)
+    asyncio.create_task(bot.start(TOKEN))
+    
+    print("🔌 [タスク登録] 自動コマンド配備タスクをイベントループに投入...", flush=True)
+    asyncio.create_task(startup_automation_task())
+    
+    print("📢 すべての非同期コルーチンが起動しました。永続スリープに入ります。", flush=True)
+    
+    # なぜ: asyncio.Event().wait() のみだとシグナルや特定環境下で早期復帰して終了する可能性があるため、
+    # 意図的な無限非同期ウェイトループを配置して、プロセスの早期離脱を100%遮断します。
+    while True:
+        await asyncio.sleep(3600)
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        print("プログラムが手動で終了されました。", flush=True)
+    except Exception as main_err:
+        print(f"🛑 [最上位クラッシュ] main実行中に致命的な例外が発生しました: {main_err}", file=sys.stderr, flush=True)
+        traceback.print_exc(file=sys.stderr)
+        sys.exit(1)

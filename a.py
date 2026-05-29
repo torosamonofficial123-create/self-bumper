@@ -100,12 +100,18 @@ COMMANDS_QUEUE = [
 # ==========================================
 bot = discord.Client()
 
-async def run_single_command_loop(channel, cmd_info):
+async def run_single_command_loop(channel, cmd_info, initial_delay):
     bot_id = cmd_info["bot_id"]
     cmd_name = cmd_info["name"]
     cmd_id = cmd_info["command_id"]
     cmd_version = cmd_info["version"]
     base_delay = cmd_info["interval"]
+
+    # なぜ: 起動直後に全タスクが一斉に同一チャンネルへリクエストを投げると、
+    # ゲートウェイのイベント詰まりやレートリミットを誘発するため、タスクごとに個別の初期遅延を挟みます。
+    if initial_delay > 0:
+        print(f"⏳ [初期分散待機] Bot ID: {bot_id} は送信衝突を避けるため {initial_delay} 秒待機します...", flush=True)
+        await asyncio.sleep(initial_delay)
 
     try:
         print(f"📡 [ダイレクトアプローチ] Bot ID: {bot_id} の '/{cmd_name}' を実体化ビルドします...", flush=True)
@@ -127,31 +133,31 @@ async def run_single_command_loop(channel, cmd_info):
         
         state = bot._connection
         target_command = SlashCommandClass(state=state, data=payload)
-        
-        print(f"🎯 [ビルド成功] 具象コマンドオブジェクトの復元に成功: /{cmd_name} (ID: {cmd_id}, Version: {cmd_version})", flush=True)
+        print(f"🎯 [ビルド成功] 具象コマンドオブジェクトの復元に成功: /{cmd_name} (ID: {cmd_id})", flush=True)
 
-        # --- 初回送信 ---
-        print(f"⚡ [即時送信直前] チャンネルへ '/{cmd_name}' を位置引数経由で直接投入します...", flush=True)
-        
-        # なぜ: ライブラリの内部実装（commands.py:623）において、引数は `super().__call__(*self._parse_kwargs(kwargs), channel)`
-        # と処理されるため、キーワード引数（channel=channel）で渡すと末尾の位置引数が欠落して TypeError になります。
-        # 代わりに、オブジェクトインスタンスをダイレクトに呼び出すか、第一位置引数として channel を直接流し込みます。
-        res = await target_command(channel)
-        print(f"✨ [送信成功ログ] '/{cmd_name}' (Bot: {bot_id}) の送信リクエストが通過。応答: {res}", flush=True)
-
-        # --- 定期送信ループ ---
         while True:
+            print(f"⚡ [送信直前] チャンネルへ '/{cmd_name}' を投入します... (Bot: {bot_id})", flush=True)
+            try:
+                # なぜ: discord.py-self の内部実装はコマンド送信HTTPリクエスト直後に `wait_for('interaction_finish')` 
+                # 等によりDiscordからの応答パケット受信を3秒間同期追跡します。ログが示す通り、Discord側の反映遅延や
+                # 複数同時送信によってこのイベント受信がタイムアウトすると `InvalidData` 例外が上がります。
+                # しかし、HTTPリクエスト自体はすでにDiscordへ到達して処理が通過しているため、この例外は安全に捕捉・無視して
+                # ループを維持させる必要があります。
+                res = await target_command(channel)
+                print(f"✨ [送信成功ログ] '/{cmd_name}' (Bot: {bot_id}) の応答を受信。応答: {res}", flush=True)
+            except discord.errors.InvalidData as e:
+                print(f"⚠️ [応答タイムアウト警告] '/{cmd_name}' (Bot: {bot_id}) の送信完了後のイベント応答が時間内に返されませんでした（パケット自体は送信されています）: {e}", flush=True)
+            except discord.errors.HTTPException as http_err:
+                print(f"🛑 [HTTPエラー] APIリクエスト自体が拒否されました (Bot: {bot_id}): {http_err}", file=sys.stderr, flush=True)
+
+            # 次回送信までのインターバル計算
             yuragi = random.uniform(5.0, 15.0)
             total_delay = base_delay + yuragi
             print(f"⏳ [待機スケジュール] 次の送信まで {total_delay:.2f} 秒待機します (Bot: {bot_id})", flush=True)
             await asyncio.sleep(total_delay)
-            
-            print(f"⚡ [定期送信直前] '/{cmd_name}' を送信します...", flush=True)
-            await target_command(channel)
-            print(f"🔥 [定期送信成功ログ] '/{cmd_name}' (Bot: {bot_id}) の直接定期実行に成功しました。", flush=True)
 
     except Exception as e:
-        print(f"🚨 [エラー] 実行ループ内で例外が発生しました (Bot: {bot_id}): {e}", file=sys.stderr, flush=True)
+        print(f"🚨 [致命的エラー] ループが完全に破壊されました (Bot: {bot_id}): {e}", file=sys.stderr, flush=True)
         traceback.print_exc(file=sys.stderr)
 
 
@@ -172,9 +178,12 @@ async def startup_automation_task():
         traceback.print_exc(file=sys.stderr)
         return
 
-    print("🔄 各コマンドの送信タスクをイベントループに個別に投入します...", flush=True)
-    for cmd_info in COMMANDS_QUEUE:
-        asyncio.ensure_future(run_single_command_loop(channel, cmd_info))
+    print("🔄 各コマンドの送信タスクを時間差でイベントループに投入します...", flush=True)
+    # なぜ: 初期送信のタイミングを意図的に 10 秒ずつずらし、同一時間帯に `wait_for` の追跡スレッドが
+    # 複数競合してイベントを食い合う現象、および Discord API からのスパム判定を防御します。
+    for index, cmd_info in enumerate(COMMANDS_QUEUE):
+        delay = index * 10
+        asyncio.create_task(run_single_command_loop(channel, cmd_info, delay))
 
 
 # ==========================================

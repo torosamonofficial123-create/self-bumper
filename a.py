@@ -4,6 +4,7 @@ import asyncio
 import random
 import datetime
 import traceback
+from zoneinfo import ZoneInfo
 from dotenv import load_dotenv
 import discord
 import discord.state
@@ -18,7 +19,7 @@ try:
     print("📦 [インポート成功] discord.commands.SlashCommand を検出しました。", flush=True)
 except (ImportError, AttributeError) as e:
     SlashCommandClass = None
-    print(f"⚠️ [互換性警告] discord.commands.SlashCommand が見つかりません（通常discord.py等の可能性）: {e}", file=sys.stderr, flush=True)
+    print(f"⚠️ [互換性警告] discord.commands.SlashCommand が見つかりません: {e}", file=sys.stderr, flush=True)
 
 if hasattr(discord.state.ConnectionState, "parse_ready_supplemental"):
     def completely_replaced_parse_ready_supplemental(self, data):
@@ -41,11 +42,7 @@ load_dotenv()
 TOKEN = os.getenv("DISCORD_TOKEN")
 CHANNEL_ID_STR = os.getenv("TARGET_CHANNEL_ID")
 PORT_STR = os.getenv("PORT", "10000")
-SCHEDULE_MODE = os.getenv("SCHEDULE_MODE", "daily_window").strip().lower()  # "daily_window" | "interval"
-
-if SCHEDULE_MODE not in {"daily_window", "interval"}:
-    print(f"❌ バリデーションエラー: 不正な SCHEDULE_MODE='{SCHEDULE_MODE}'", file=sys.stderr, flush=True)
-    sys.exit(1)
+TIMEZONE_NAME = os.getenv("TIMEZONE", "Asia/Tokyo").strip()
 
 if not TOKEN:
     print("❌ エラー: DISCORD_TOKEN が設定されていません。", file=sys.stderr, flush=True)
@@ -56,7 +53,8 @@ try:
         raise ValueError("TARGET_CHANNEL_ID が設定されていません。")
     TARGET_CHANNEL_ID = int(CHANNEL_ID_STR)
     PORT = int(PORT_STR)
-except ValueError as e:
+    TZ = ZoneInfo(TIMEZONE_NAME)
+except Exception as e:
     print(f"❌ バリデーションエラー: {e}", file=sys.stderr, flush=True)
     sys.exit(1)
 
@@ -64,9 +62,6 @@ except ValueError as e:
 # ==========================================
 # 2. コマンド・スケジュール設定
 # ==========================================
-START_HOUR = 6  # UTC (JST 15:00)
-END_HOUR = 7    # UTC (JST 16:00 未満まで)
-
 COMMANDS_QUEUE = [
     {
         "bot_id": 761562078095867916,
@@ -107,18 +102,66 @@ def track_task(coro) -> asyncio.Task:
 
 
 @bot.event
+async def on_connect():
+    print("🔌 [イベント] Gateway 接続 (on_connect)", flush=True)
+
+
+@bot.event
+async def on_disconnect():
+    print("⚠️ [イベント] Gateway 切断 (on_disconnect)", flush=True)
+
+
+@bot.event
+async def on_resumed():
+    print("🔄 [イベント] セッション復帰 (on_resumed)", flush=True)
+
+
+@bot.event
 async def on_ready():
     print(f"✅ ログイン完了: {bot.user}", flush=True)
     ready_event.set()
 
 
-def calc_next_run_time(now: datetime.datetime) -> datetime.datetime:
-    total_minutes = random.randint(START_HOUR * 60, END_HOUR * 60 - 1)
-    hour, minute = divmod(total_minutes, 60)
-    candidate = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
-    if candidate <= now:
-        candidate += datetime.timedelta(days=1)
-    return candidate
+@bot.event
+async def on_error(event_method, *args, **kwargs):
+    print(f"🛑 [イベント例外] {event_method}", file=sys.stderr, flush=True)
+    traceback.print_exc(file=sys.stderr)
+
+
+def build_window_for_date(base_date: datetime.date) -> tuple[datetime.datetime, datetime.datetime]:
+    """指定日の稼働ウィンドウ (start_dt, end_dt) を返す。
+    start_dt: 06:00〜06:59 のランダム時刻
+    end_dt:   当日 22:00 〜 翌日 01:30 のランダム時刻
+    """
+    start_offset_sec = random.randint(0, 60 * 60 - 1)
+    start_dt = datetime.datetime.combine(base_date, datetime.time(6, 0), tzinfo=TZ) + datetime.timedelta(
+        seconds=start_offset_sec
+    )
+
+    # 22:00 (0分) から翌日 01:30 (210分) までのランダムな終了時刻
+    end_offset_min = random.randint(0, 3 * 60 + 30)
+    end_dt = datetime.datetime.combine(base_date, datetime.time(22, 0), tzinfo=TZ) + datetime.timedelta(
+        minutes=end_offset_min
+    )
+    return start_dt, end_dt
+
+
+def get_active_or_next_window(now: datetime.datetime) -> tuple[datetime.datetime, datetime.datetime]:
+    """現在時刻に対して有効な稼働ウィンドウ（または次回ウィンドウ）を返す。"""
+    today = now.date()
+    yesterday = today - datetime.timedelta(days=1)
+
+    # 前日開始のウィンドウがまだ終わっていない（深夜0:00〜1:30台）ケースを考慮
+    prev_start, prev_end = build_window_for_date(yesterday)
+    if prev_start <= now < prev_end:
+        return prev_start, prev_end
+
+    today_start, today_end = build_window_for_date(today)
+    if now < today_end:
+        return today_start, today_end
+
+    tomorrow = today + datetime.timedelta(days=1)
+    return build_window_for_date(tomorrow)
 
 
 async def execute_slash_command(channel, cmd_info):
@@ -158,24 +201,66 @@ async def run_single_command_loop(channel, cmd_info):
     bot_id = cmd_info["bot_id"]
     cmd_name = cmd_info["name"]
 
+    # 1回目: 起動直後に即時実行
+    print(f"🚀 [初回即時実行] Bot: {bot_id} /{cmd_name}", flush=True)
+    await execute_slash_command(channel, cmd_info)
+
+    # 2回目以降: 毎日 6:00〜7:00 開始 / 22:00〜翌 1:30 終了のウィンドウで運用
     while True:
-        if SCHEDULE_MODE == "daily_window":
-            now = datetime.datetime.now(datetime.timezone.utc)
-            next_run_time = calc_next_run_time(now)
-            sleep_sec = max(0.0, (next_run_time - now).total_seconds())
-            print(f"⏳ [日次枠待機] Bot: {bot_id} /{cmd_name} 次回={next_run_time.isoformat()} ({sleep_sec:.1f}s)", flush=True)
+        now = datetime.datetime.now(TZ)
+        start_dt, end_dt = get_active_or_next_window(now)
+
+        if now < start_dt:
+            sleep_sec = (start_dt - now).total_seconds()
+            print(
+                f"⏳ [開始待ち] Bot: {bot_id} /{cmd_name} 開始={start_dt.isoformat()} "
+                f"終了={end_dt.isoformat()} ({sleep_sec:.1f}s)",
+                flush=True,
+            )
             await asyncio.sleep(sleep_sec)
-            await execute_slash_command(channel, cmd_info)
-        else:
-            yuragi = random.uniform(60.0 * 60.0 * 1.0, 60.0 * 60.0 * 3.5)
-            print(f"⏳ [間隔待機] Bot: {bot_id} /{cmd_name} {yuragi / 3600:.2f}時間後に実行", flush=True)
-            await asyncio.sleep(yuragi)
+
+        print(
+            f"🟢 [稼働中] Bot: {bot_id} /{cmd_name} 終了予定={end_dt.isoformat()}",
+            flush=True,
+        )
+
+        while True:
+            now = datetime.datetime.now(TZ)
+            if now >= end_dt:
+                print(f"🌙 [終了時刻到達] Bot: {bot_id} /{cmd_name} 本日の稼働を終了します。", flush=True)
+                break
+
+            interval_sec = random.uniform(60.0 * 60.0 * 1.0, 60.0 * 60.0 * 3.5)
+            next_dt = now + datetime.timedelta(seconds=interval_sec)
+            if next_dt >= end_dt:
+                remain_sec = max(0.0, (end_dt - now).total_seconds())
+                print(
+                    f"⏳ [終了まで待機] Bot: {bot_id} /{cmd_name} 次回間隔が終了時刻を超えるため {remain_sec:.1f}s 待機",
+                    flush=True,
+                )
+                await asyncio.sleep(remain_sec)
+                break
+
+            print(
+                f"⏳ [間隔待機] Bot: {bot_id} /{cmd_name} {interval_sec / 3600:.2f}時間後 (次回={next_dt.isoformat()})",
+                flush=True,
+            )
+            await asyncio.sleep(interval_sec)
             await execute_slash_command(channel, cmd_info)
 
 
 async def startup_automation_task():
     print("⏳ [自動タスク] Discord ログイン完了を待機中...", flush=True)
-    await ready_event.wait()
+    try:
+        await asyncio.wait_for(ready_event.wait(), timeout=60.0)
+    except asyncio.TimeoutError:
+        print(
+            "⚠️ [自動タスク] 60秒以内に on_ready が来ませんでした。トークン・認証・ネットワークを確認してください。",
+            file=sys.stderr,
+            flush=True,
+        )
+        return
+
     await asyncio.sleep(5.0)
 
     try:
@@ -189,7 +274,6 @@ async def startup_automation_task():
     for cmd_info in COMMANDS_QUEUE:
         track_task(run_single_command_loop(channel, cmd_info))
 
-    # ループタスク群が完了またはキャンセルされるまで待機
     if background_tasks:
         await asyncio.gather(*list(background_tasks), return_exceptions=True)
 
@@ -219,13 +303,12 @@ async def main():
 
     site = web.TCPSite(runner, "0.0.0.0", PORT)
     await site.start()
-    print(f"🌐 ヘルスチェックサーバー起動 (Port: {PORT}, Mode: {SCHEDULE_MODE})", flush=True)
+    print(f"🌐 ヘルスチェックサーバー起動 (Port: {PORT}, TZ: {TIMEZONE_NAME})", flush=True)
 
     bot_task = asyncio.create_task(bot.start(TOKEN))
     startup_task = asyncio.create_task(startup_automation_task())
 
     try:
-        # bot.start() が先に例外終了した場合、startup_task も道連れにして後始末する
         done, pending = await asyncio.wait(
             {bot_task, startup_task},
             return_when=asyncio.FIRST_EXCEPTION,
@@ -236,7 +319,6 @@ async def main():
                 print(f"🛑 [タスク異常終了] {exc}", file=sys.stderr, flush=True)
                 raise exc
 
-        # 正常終了ケース（通常は bot_task が動き続ける）
         await asyncio.gather(*pending, return_exceptions=True)
     finally:
         await cancel_background_tasks()
